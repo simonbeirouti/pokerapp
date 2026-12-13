@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#241a0c">
+  <title>Dealer · Poker Chips</title>
+  <link rel="manifest" href="/dealer.webmanifest">
+  <link rel="icon" href="/icons/dealer-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="/icons/dealer-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Dealer">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="dealer">
+  <div id="pinview" class="splash hidden">
+    <form id="pinform" class="card">
+      <div class="logo">♠</div>
+      <h1>Dealer PIN</h1>
+      <input id="pin" type="password" inputmode="numeric" placeholder="PIN" required>
+      <button class="primary big" type="submit">Unlock</button>
+    </form>
+  </div>
+
+  <div id="app" class="app">
+    <button id="menu" class="corner left iconbtn" aria-label="Menu">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+    </button>
+    <div class="corner right seg" id="tabs">
+      <button type="button" data-view="table">Table</button>
+      <button type="button" data-view="players">Players</button>
+    </div>
+
+    <main id="tableview" class="tablearea"><div id="table" class="table"></div></main>
+    <footer id="dock" class="dock">
+      <div id="dinfo" class="dinfo"></div>
+      <div id="dmain"></div>
+      <div id="dacts"></div>
+    </footer>
+
+    <section id="playersview" class="players hidden"><div id="plist" class="plist"></div></section>
+  </div>
+
+  <script src="/shared.js"></script>
+  <script>
+    let s = null;
+    let view = localStorage.getItem('dealerView') === 'players' ? 'players' : 'table';
+    const winners = new Map(); // pot index -> Set of player ids ticked at showdown
+    let winnersKey = '';
+
+    function onUnauthorized() {
+      localStorage.removeItem('dealerPin');
+      $('#pinview').classList.remove('hidden');
+      $('#app').classList.add('hidden');
+    }
+    async function checkAuth() {
+      try {
+        await api('/api/dealer/auth', {});
+        $('#pinview').classList.add('hidden');
+        $('#app').classList.remove('hidden');
+        return true;
+      } catch (e) {
+        if (e.status === 401) onUnauthorized();
+        else toast(e.message, true);
+        return false;
+      }
+    }
+    $('#pinform').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      localStorage.setItem('dealerPin', $('#pin').value);
+      if (!(await checkAuth())) toast('Wrong PIN', true);
+    });
+    checkAuth();
+
+    const player = (id) => s.players.find((p) => p.id === id);
+    const isActive = () => !!(s.hand && s.hand.active);
+    const inHand = (id) => isActive() && s.hand.players.some((p) => p.id === id);
+    const potLabel = (i, n) => (n === 1 ? 'Pot' : i === 0 ? 'Main pot' : `Side pot ${i}`);
+    // Which player the dealer is (if playing). Stored with the name so a stale id (deleted database,
+    // removed player) never silently points at someone else.
+    localStorage.removeItem('dealerPlayerId'); // older id-only format
+    const myId = () => {
+      let me = null;
+      try { me = JSON.parse(localStorage.getItem('dealerMe') || 'null'); } catch {}
+      if (!me || !s) return null;
+      const p = s.players.find((x) => x.id === me.id);
+      return p && p.name.toLowerCase() === String(me.name).toLowerCase() ? p.id : null;
+    };
+    const setMe = (p) => { if (p) localStorage.setItem('dealerMe', JSON.stringify({ id: p.id, name: p.name })); else localStorage.removeItem('dealerMe'); };
+    // Ask for a name and add that player to the lobby; on an error (e.g. name taken) ask again.
+    async function addPlayer(title) {
+      let name = '';
+      for (;;) {
+        name = await sheet.text({ title, body: `Joins the lobby with ${fmt(s.settings.startingStack)} chips.`, placeholder: 'Name', value: name, ok: 'Add' });
+        if (!name) return null;
+        const r = await act('/api/dealer/add-player', { name }, `${name} added to the lobby`);
+        if (r) return r.player;
+      }
+    }
+    const seatedIds = () => s.players.filter((p) => p.seat !== null).sort((a, b) => a.seat - b.seat).map((p) => p.id);
+
+    $('#tabs').addEventListener('click', (e) => {
+      const v = e.target.closest('button')?.dataset.view;
+      if (!v) return;
+      view = v;
+      localStorage.setItem('dealerView', v);
+      rerender();
+    });
+
+    // ----- menu: undo / cancel, who I am, settings, new game -----
+    $('#menu').addEventListener('click', async () => {
+      const st = s.settings, active = isActive(), me = player(myId());
+      const v = await sheet.choose({
+        title: 'Menu',
+        body: active ? `Hand #${s.hand.no} in progress · ${fmt(s.totalChips)} chips in play` : `${fmt(s.totalChips)} chips in play`,
+        // Only what can be done right now.
+        options: [
+          s.canUndo && { label: 'Undo', sub: (s.hand && s.hand.last) || 'last action', value: 'undo' },
+          active && { label: 'Cancel hand', sub: 'refund all bets', value: 'cancel', cls: 'warn' },
+          { label: 'I am…', sub: me ? me.name : 'not playing', value: 'me' },
+          !active && { label: 'Blinds', sub: `${fmt(st.smallBlind)} / ${fmt(st.bigBlind)}`, value: 'blinds' },
+          !active && { label: 'Starting stack', sub: fmt(st.startingStack), value: 'stack' },
+          { label: 'New game', sub: 'reset every stack', value: 'new', cls: 'warn' },
+          { label: 'New game', sub: 'and remove everyone', value: 'clear', cls: 'warn' },
+        ].filter(Boolean),
+      });
+      if (v === 'undo') { const r = await act('/api/dealer/undo', {}); if (r) toast(`Undone: ${r.undone}`); }
+      if (v === 'cancel' && await sheet.confirm({ title: `Cancel hand #${s.hand.no}?`, body: `Every chip bet this hand (${fmt(s.hand.players.reduce((t, p) => t + p.total, 0))}) goes back to its owner.`, ok: 'Cancel and refund', cancel: 'Keep playing', danger: true })) {
+        act('/api/dealer/cancel-hand', {}, 'Hand cancelled, refunded');
+      }
+      if (v === 'me') {
+        const cur = myId();
+        const id = await sheet.choose({
+          title: 'Which player are you?',
+          body: 'Your action buttons appear here on your turn. Other players act from their own phones.',
+          options: [
+            { label: 'Not playing', value: -1, cls: cur ? '' : 'primary' },
+            ...s.players.map((p) => ({ label: p.name, value: p.id, cls: p.id === cur ? 'primary' : '' })),
+            { label: 'New player…', sub: 'add me to the game', value: 'new' },
+          ],
+        });
+        if (id === 'new') {
+          const p = await addPlayer('Your name');
+          if (p) { setMe(p); rerender(); }
+        } else if (id !== null) {
+          setMe(id > 0 ? player(id) : null);
+          rerender();
+        }
+      }
+      if (v === 'blinds') {
+        const sb = await sheet.amount({ title: 'Small blind', value: st.smallBlind, min: 1, ok: 'Next',
+          presets: [1, 5, 10, 25].map((x) => ({ label: fmt(x), value: x })) });
+        if (sb === null) return;
+        const bb = await sheet.amount({ title: 'Big blind', body: `At least ${fmt(sb)}`, value: Math.max(sb * 2, sb), min: sb, ok: 'Save',
+          presets: [sb * 2, sb * 3, sb * 4].map((x) => ({ label: fmt(x), value: x })) });
+        if (bb !== null) act('/api/dealer/settings', { small_blind: sb, big_blind: bb }, `Blinds ${fmt(sb)} / ${fmt(bb)}`);
+      }
+      if (v === 'stack') {
+        const n = await sheet.amount({ title: 'Starting stack', body: 'For new players and the next new game', value: st.startingStack, min: 1, step: 100, ok: 'Save',
+          presets: [500, 1000, 2000, 5000].map((x) => ({ label: fmt(x), value: x })) });
+        if (n !== null) act('/api/dealer/settings', { starting_stack: n }, `Starting stack ${fmt(n)}`);
+      }
+      if (v === 'new' || v === 'clear') {
+        const clear = v === 'clear';
+        if (await sheet.confirm({
+          title: clear ? 'New game and remove everyone?' : 'Start a new game?',
+          body: clear ? 'Every player is removed and any hand in progress ends.' : `Every stack resets to ${fmt(st.startingStack)} and any hand in progress ends. Seating is kept.`,
+          ok: 'Start new game', danger: true,
+        })) act('/api/dealer/new-game', { starting_stack: st.startingStack, clear_players: clear }, 'New game started');
+      }
+    });
+
+    // ----- Players list -----
+    const setOrder = (ids, msg) => act('/api/dealer/order', { player_ids: ids }, msg);
+    $('#plist').addEventListener('click', async (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      const id = Number(b.dataset.id);
+      const ids = seatedIds();
+      const i = ids.indexOf(id);
+      const a = b.dataset.a;
+      if (a === 'up' && i > 0) { [ids[i - 1], ids[i]] = [ids[i], ids[i - 1]]; setOrder(ids); }
+      if (a === 'down' && i >= 0 && i < ids.length - 1) { [ids[i + 1], ids[i]] = [ids[i], ids[i + 1]]; setOrder(ids); }
+      if (a === 'out') setOrder(ids.filter((x) => x !== id), `${player(id).name} is out`);
+      if (a === 'seat') setOrder([...ids, id], `${player(id).name} is seated`);
+      if (a === 'dbtn') act('/api/dealer/button', { seat: player(id).seat }, `Button on ${player(id).name}`);
+      if (a === 'open') rowSheet(player(id));
+      if (a === 'add') addPlayer('Add player');
+    });
+
+    async function rowSheet(p) {
+      if (inHand(p.id)) {
+        await sheet.choose({ title: p.name, body: `In this hand with ${fmt(p.balance)} behind. Chip changes wait until the hand ends.` });
+        return;
+      }
+      const st = s.settings;
+      const v = await sheet.choose({
+        title: p.name, body: `${fmt(p.balance)} chips`,
+        options: [
+          { label: 'Add chips', value: 'add' },
+          { label: 'Take chips', value: 'sub', disabled: p.balance === 0 },
+          { label: 'Set stack', value: 'set' },
+          { label: 'Remove player', value: 'remove', cls: 'warn' },
+        ],
+      });
+      if (v === 'add') {
+        const n = await sheet.amount({ title: `Add chips · ${p.name}`, body: `Now ${fmt(p.balance)}`, value: st.startingStack, min: 1, step: st.bigBlind, ok: 'Add',
+          presets: [st.startingStack, Math.round(st.startingStack / 2), st.bigBlind * 10].map((x) => ({ label: fmt(x), value: x })) });
+        if (n !== null) act('/api/dealer/adjust', { player_id: p.id, delta: n }, `${p.name} +${fmt(n)}`);
+      }
+      if (v === 'sub') {
+        const n = await sheet.amount({ title: `Take chips · ${p.name}`, body: `Now ${fmt(p.balance)}`, value: Math.min(p.balance, st.bigBlind * 10), min: 1, max: p.balance, step: st.bigBlind, ok: 'Take', danger: true,
+          presets: [{ label: 'All', value: p.balance }] });
+        if (n !== null) act('/api/dealer/adjust', { player_id: p.id, delta: -n }, `${p.name} −${fmt(n)}`);
+      }
+      if (v === 'set') {
+        const n = await sheet.amount({ title: `Set stack · ${p.name}`, value: p.balance, min: 0, step: st.bigBlind, ok: 'Set stack',
+          presets: [{ label: 'Start stack', value: st.startingStack }, { label: 'Zero', value: 0 }] });
+        if (n !== null && n !== p.balance) act('/api/dealer/adjust', { player_id: p.id, balance: n }, `${p.name} now ${fmt(n)}`);
+      }
+      if (v === 'remove' && await sheet.confirm({ title: `Remove ${p.name}?`, body: `Their ${fmt(p.balance)} chips leave the game.`, ok: 'Remove', danger: true })) {
+        act('/api/dealer/remove', { player_id: p.id }, `${p.name} removed`);
+      }
+    }
+
+    function renderPlayers() {
+      const active = isActive();
+      const seated = s.players.filter((p) => p.seat !== null).sort((a, b) => a.seat - b.seat);
+      const lobby = s.players.filter((p) => p.seat === null);
+      const main = (p) => `<button type="button" class="pmain" data-a="open" data-id="${p.id}">${avatar(p.name)}<span class="pn"><b>${esc(p.name)}</b><small>${fmt(p.balance)}${p.id === myId() ? ' · you' : ''}</small></span></button>`;
+      let html = `<div class="phead"><span>At the table</span><span>${active ? 'order locked during the hand' : 'order of play'}</span></div>`;
+      html += seated.length ? seated.map((p, i) => {
+        const locked = active && inHand(p.id);
+        const lockAll = active;
+        return `<div class="prow">
+          <span class="pos">${i + 1}</span>
+          <button type="button" class="dslot ${s.button === p.seat ? 'on' : ''}" data-a="dbtn" data-id="${p.id}" aria-label="Dealer button" ${lockAll || p.balance === 0 || s.button === p.seat ? 'disabled' : ''}>D</button>
+          ${main(p)}
+          <button type="button" class="ib" data-a="up" data-id="${p.id}" aria-label="Move up" ${lockAll || i === 0 ? 'disabled' : ''}>▲</button>
+          <button type="button" class="ib" data-a="down" data-id="${p.id}" aria-label="Move down" ${lockAll || i === seated.length - 1 ? 'disabled' : ''}>▼</button>
+          <button type="button" class="tog" data-a="out" data-id="${p.id}" aria-label="Seated: tap to sit out" ${locked || lockAll ? 'disabled' : ''}>Seated</button>
+        </div>`;
+      }).join('') : '<p class="pempty">Nobody seated yet. Seat players from the lobby below.</p>';
+      html += `<div class="phead"><span>Lobby</span><span>${lobby.length ? 'tap Seat to add to the table' : ''}</span></div>`;
+      html += lobby.length ? lobby.map((p) => `<div class="prow lobby">${main(p)}
+          <button type="button" class="seatbtn" data-a="seat" data-id="${p.id}" ${seated.length >= s.seats ? 'disabled' : ''}>Seat</button></div>`).join('')
+        : '<p class="pempty">Nobody waiting. Players join from the main page, or add them here.</p>';
+      html += '<button type="button" class="addbtn" data-a="add">+ Add player</button>';
+      $('#plist').innerHTML = html;
+    }
+
+    // ----- Table view dock -----
+    // The dealer gets action buttons on their own turn. For anyone else (e.g. a player without a phone)
+    // they tap "Act for X", which shows X's buttons for that one turn.
+    let actFor = ''; // `${hand no}:${seq}` of the turn the dealer chose to act on
+    const turnKey = () => (s && s.hand ? `${s.hand.no}:${s.hand.seq}` : '');
+    const updateActs = mountActions($('#dacts'), {
+      getId: () => {
+        const t = s && s.hand && s.hand.toAct;
+        return t && (t === myId() || actFor === turnKey()) ? t : null;
+      },
+      endpoint: '/api/dealer/act',
+      line: (st, L) => {
+        const h = st.hand;
+        if (!L) {
+          if (!h || !h.active || !h.toAct) return '';
+          const p = h.players.find((x) => x.id === h.toAct);
+          return `<span>Waiting for <b>${esc(p.name)}</b></span><button type="button" class="actfor" data-actfor>Act for ${esc(p.name)}</button>`;
+        }
+        const p = h.players.find((x) => x.id === L.playerId);
+        const owe = L.canCheck ? 'nothing to call' : `${fmt(L.toCall)} to call`;
+        return `<span>${L.playerId === myId() ? '<b>Your turn</b>' : `Acting for <b>${esc(p.name)}</b>`} · ${owe}</span>`;
+      },
+    });
+    $('#dacts').addEventListener('click', (e) => {
+      if (!e.target.closest('[data-actfor]')) return;
+      actFor = turnKey();
+      rerender();
+    });
+
+    $('#dmain').addEventListener('click', async (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.a === 'start') act('/api/dealer/start-hand', {});
+      if (b.dataset.a === 'players') { view = 'players'; localStorage.setItem('dealerView', view); rerender(); }
+      if (b.dataset.cand) {
+        const i = Number(b.dataset.pot), id = Number(b.dataset.cand);
+        const set = winners.get(i) || new Set();
+        set.has(id) ? set.delete(id) : set.add(id);
+        winners.set(i, set);
+        rerender();
+      }
+      if (b.dataset.award) {
+        const i = Number(b.dataset.award);
+        const pot = s.hand.pots[i];
+        const ids = [...(winners.get(i) || [])].filter((id) => pot.eligible.includes(id));
+        if (!ids.length) return toast('Tap the winner first', true);
+        const names = ids.map((id) => player(id)?.name || '?');
+        const label = potLabel(i, s.hand.pots.length);
+        const split = ids.length > 1 ? ` Split ${ids.length} ways; an odd chip goes to the first winner left of the button.` : '';
+        if (!(await sheet.confirm({ title: `${label}: ${fmt(pot.amount)}`, body: `Award to ${names.join(' & ')}?${split}`, ok: 'Award' }))) return;
+        if (await act('/api/dealer/award', { pot: i, winner_ids: ids, seq: s.hand.seq }, `${label} to ${names.join(' & ')}`)) { winners.delete(i); rerender(); }
+      }
+    });
+
+    function renderDock() {
+      const h = s.hand, active = isActive();
+      let info = '', main = '';
+      if (!active) {
+        const ready = s.players.filter((p) => p.seat !== null && p.balance > 0).length;
+        if (h) info = `<span class="sub">Hand #${h.no} over</span><span class="res">${esc((h.result || []).join(' · '))}</span>`;
+        main = ready >= 2
+          ? `<button type="button" class="go big" data-a="start">Start hand #${s.handNo + 1}</button>`
+          : `<button type="button" class="big" data-a="players">Seat at least two players</button>`;
+      } else if (h.street === 'showdown') {
+        info = `<span class="instr">${esc(h.instruction)}</span>`;
+        const key = `${h.no}`;
+        if (winnersKey !== key) { winners.clear(); winnersKey = key; }
+        const i = h.pots.findIndex((p) => !p.winners);
+        const pot = h.pots[i];
+        const open = h.pots.filter((p) => !p.winners).length;
+        const sel = winners.get(i) || new Set();
+        const name = (id) => esc(h.players.find((p) => p.id === id).name);
+        main = `<div class="pick">
+          <div class="pickh"><span>${potLabel(i, h.pots.length)} <b>${fmt(pot.amount)}</b></span><small>${open > 1 ? `${open} pots left` : 'tap the winner'}</small></div>
+          <div class="cands">${pot.eligible.map((id) => `<button type="button" class="cand ${sel.has(id) ? 'on' : ''}" data-pot="${i}" data-cand="${id}">${name(id)}</button>`).join('')}</div>
+          <button type="button" class="primary big" data-award="${i}" ${sel.size ? '' : 'disabled'}>${sel.size > 1 ? `Split ${sel.size} ways` : 'Award'}</button>
+        </div>`;
+      } else {
+        info = `<span class="instr">${esc(h.instruction)}</span>`;
+      }
+      $('#dinfo').innerHTML = info;
+      $('#dinfo').classList.toggle('hidden', !info);
+      $('#dmain').innerHTML = main;
+      $('#dmain').classList.toggle('hidden', !main);
+      updateActs(s);
+    }
+
+    startPolling((state) => {
+      s = state;
+      $('#tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
+      $('#tableview').classList.toggle('hidden', view !== 'table');
+      $('#dock').classList.toggle('hidden', view !== 'table');
+      $('#playersview').classList.toggle('hidden', view !== 'players');
+      if (view === 'table') {
+        renderTable($('#table'), s, { meId: myId() });
+        renderDock();
+      } else {
+        renderPlayers();
+      }
+    });
+  </script>
+</body>
+</html>

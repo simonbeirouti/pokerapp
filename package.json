@@ -1,0 +1,7 @@
+{
+  "name": "poker-chips",
+  "private": true,
+  "description": "Shared poker chip tracker with a No-Limit Hold'em betting engine (no dependencies)",
+  "engines": { "node": ">=22.5" },
+  "scripts": { "start": "node server.js", "test": "node --test" }
+}

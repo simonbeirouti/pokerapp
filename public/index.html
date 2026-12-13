@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b2a20">
+  <title>Poker Chips</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="/icons/icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Chips">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="player">
+  <div id="app" class="app">
+    <main class="tablearea"><div id="table" class="table"></div></main>
+    <footer class="dock"><div id="actions"></div></footer>
+  </div>
+
+  <div id="joinview" class="splash hidden">
+    <form id="join" class="card">
+      <div class="logo">♠</div>
+      <h1>Poker Chips</h1>
+      <input id="name" maxlength="20" placeholder="Your name" autocomplete="nickname" required>
+      <button class="go big" type="submit">Join the table</button>
+      <p>The dealer seats you. Use the same name to pick up where you left off.</p>
+    </form>
+  </div>
+
+  <script src="/shared.js"></script>
+  <script>
+    let me = JSON.parse(localStorage.getItem('player') || 'null'); // {id, name}
+    let joining = false;
+    let wasTurn = false;
+
+    const updateActions = mountActions($('#actions'), {
+      getId: () => me && me.id,
+      endpoint: '/api/act',
+      line: (s, L) => (L || !me ? '' : waitingLine(s, me.id)),
+    });
+
+    function showJoin() {
+      me = null;
+      localStorage.removeItem('player');
+      $('#joinview').classList.remove('hidden');
+      rerender();
+    }
+
+    async function join(name) {
+      joining = true;
+      const r = await act('/api/join', { name });
+      joining = false;
+      if (!r) return;
+      me = r.player;
+      localStorage.setItem('player', JSON.stringify(me));
+      localStorage.setItem('playerName', me.name);
+      $('#joinview').classList.add('hidden');
+      rerender();
+    }
+
+    $('#join').addEventListener('submit', (e) => { e.preventDefault(); join($('#name').value); });
+    $('#name').value = localStorage.getItem('playerName') || '';
+
+    // Re-join by name on load: resumes the same player (or recreates them if the dealer removed them).
+    if (me) join(me.name); else showJoin();
+
+    startPolling((s) => {
+      if (me && !joining && !s.players.some((p) => p.id === me.id)) {
+        // Removed by the dealer or the game was cleared: back to the join screen.
+        toast('You are no longer at the table. Join again.', true);
+        showJoin();
+        return;
+      }
+      renderTable($('#table'), s, { meId: me && me.id });
+      const turn = updateActions(s);
+      if (turn && !wasTurn) {
+        if (navigator.vibrate) navigator.vibrate([90, 60, 90]);
+        const a = $('#actions');
+        a.classList.remove('pulse');
+        void a.offsetWidth; // restart the animation
+        a.classList.add('pulse');
+      }
+      wasTurn = turn;
+    });
+  </script>
+</body>
+</html>
